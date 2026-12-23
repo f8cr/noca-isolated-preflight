@@ -17,12 +17,26 @@ jobs:
           tmp=$(mktemp -d "$RUNNER_TEMP/noca.XXXXXXXX")
           cd "$tmp"
           export PATH="$tmp:$PATH" DOCKER_HOST=unix:///var/run/docker.sock
+          diagnose() {
+            python3 - "$1" <<'PY'
+          import re,sys
+          from pathlib import Path
+          s=Path(sys.argv[1]).read_text(errors="replace")[:65536].lower()
+          terms="""error failed failure invalid unsupported unavailable not found missing permission denied cannot unable refused timeout connection reset no such file directory not exist no such host no space service user systemd systemctl systemd-creds secret secret-service collection default locked dbus bus backend credential credentials store initialize configure probe access encryption encrypt decrypt key protected gateway managed openshell cli create start prepare write read setup provision config validation runtime state tls certificate supervisor sandbox image cosign registry download manifest checksum digest signature verify verification network docker socket endpoint denied unauthorized forbidden rate limit permission daemon status running stopped provisioning starting destroying diagnostic conflict service file is unavailable connected bind address in use command option unrecognized option unknown flag not supported executable path load version exit code locked corrupt supervisor registration policy health check failed precondition not linked unauthenticated failed to connect to bus systemd service file is unavailable""".split()
+          terms+=["credential_"+v for v in ["backend_unavailable","backend_unsupported","missing","access_denied","corrupt","locked","conflict"]]
+          rx=r"(?<![a-z0-9_])(?:"+"|".join(map(re.escape,sorted(set(terms),key=len,reverse=True)))+r"|[45][0-9]{2})(?![a-z0-9_])"
+          for line in s.splitlines()[:20]:
+              labels=re.findall(rx,line)
+              if labels: print("stage:",' '.join(labels[:42]))
+          PY
+          }
           started=0
           cleanup() {
             set +e
             if (( started )); then
               timeout 40 noca gateway destroy --yes >destroy.log 2>&1
               echo "Gateway teardown exit=$?"
+              diagnose destroy.log
               docker ps -q | wc -l | xargs echo "Remaining running containers:"
             fi
             cd "$RUNNER_TEMP" && rm -rf -- "$tmp"
@@ -33,6 +47,7 @@ jobs:
             shift
             if "$@" >"$tag.log" 2>&1; then echo "PASS $tag"; else
               echo "FAIL $tag exit=$?"
+              diagnose "$tag.log"
               grep -Eio 'not found|no medium found|permission denied|unrecognized subcommand|no space left|connection refused|not connected|unauthorized|forbidden|timed out|timeout|unsupported|not running|not installed|signature verification failed|checksum mismatch|failed to connect to bus|failed to pull|no such file or directory|not linked|landlock|seccomp|missing signature|rate limit|denied|failed to resolve|context deadline exceeded|no matching manifest|certificate signed by unknown authority|not registered|unavailable|failed to download|image verification failed|HTTP [45][0-9]{2}' "$tag.log" | sort -u | head -15 || :
               return 1
             fi
@@ -51,7 +66,25 @@ jobs:
           check DockerPS docker ps -q || ready=0
           docker version --format '{{.Server.Version}}' || :
           check Lsof command -v lsof || ready=0
-          check X11 timeout 15 xvfb-run -a xdpyinfo || :
+          for binary in Xvfb xvfb-run xauth xdpyinfo systemd-creds; do
+            check "$binary" command -v "$binary" || :
+          done
+          cat > xcheck.py <<'PY'
+          import ctypes as c
+          x=c.CDLL('libX11.so.6')
+          x.XOpenDisplay.restype=c.c_void_p
+          d=c.c_void_p(x.XOpenDisplay(None))
+          assert d.value
+          root=x.XDefaultRootWindow(d)
+          win=x.XCreateSimpleWindow(d,root,0,0,80,60,0,0,0)
+          assert win
+          x.XMapWindow(d,win)
+          x.XSync(d,0)
+          assert x.XDisplayWidth(d,0)==1024 and x.XDisplayHeight(d,0)==768
+          x.XDestroyWindow(d,win)
+          x.XCloseDisplay(d)
+          PY
+          check X11Window timeout 20 xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' python3 xcheck.py || :
           echo "X11 test is ephemeral. No linked desktop or controller credentials."
           python3 - <<'PY'
           import ctypes
@@ -83,8 +116,27 @@ jobs:
           check OpenShell014 grep -F 0.1.4 OpenShell.log
           if check DoctorAvailable openshell doctor --help; then check Doctor timeout 30 openshell doctor || :; fi
           test "$ready" = 1
+          systemd --version | head -1 | cut -d' ' -f1-2
+          check UserCredsOption systemd-creds --user --version || :
+          check SecretServiceListed grep -Fq org.freedesktop.secrets UserBus.log || :
+          check SecretServiceAPI timeout 10 busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service ReadAlias s default || :
+          if grep -q 'o "/"' SecretServiceAPI.log; then echo "No default collection"; fi
+          if check DefaultStorage timeout 18 noca credentials doctor --root "$tmp/probe-default"; then
+            echo "Default backend usable"
+          else
+            if check SystemdProbeConfig timeout 15 noca credentials configure --root "$tmp/probe-systemd" --backend systemd &&
+               check SystemdStorage timeout 15 noca credentials doctor --root "$tmp/probe-systemd"; then
+              check ProtectedStorage noca credentials configure --backend systemd
+            fi
+          fi
           started=1
-          check GatewayStart timeout 210 noca gateway start
+          if ! check GatewayStart timeout 210 noca gateway start; then
+            check StatusAfterFailure timeout 12 noca gateway status || :
+            diagnose StatusAfterFailure.log
+            check StoreAfterFailure timeout 12 noca credentials doctor || :
+            check ServiceCreated bash -c 'systemctl --user list-unit-files --no-legend | grep -q noca' || :
+            exit 1
+          fi
           check GatewayStatus noca gateway status
           check Connected grep -iw connected GatewayStatus.log
           check Running grep -iw running GatewayStatus.log
