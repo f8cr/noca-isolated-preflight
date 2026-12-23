@@ -1,0 +1,99 @@
+name: Isolated NOCA preflight
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Measure host and test signed Lite runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test ! -e "$HOME/.noca"
+          tmp=$(mktemp -d "$RUNNER_TEMP/noca.XXXXXXXX")
+          cd "$tmp"
+          export PATH="$tmp:$PATH" DOCKER_HOST=unix:///var/run/docker.sock
+          started=0
+          cleanup() {
+            set +e
+            if (( started )); then
+              timeout 40 noca gateway destroy --yes >destroy.log 2>&1
+              echo "Gateway teardown exit=$?"
+              docker ps -q | wc -l | xargs echo "Remaining running containers:"
+            fi
+            cd "$RUNNER_TEMP" && rm -rf -- "$tmp"
+          }
+          trap cleanup EXIT
+          check() {
+            local tag=$1
+            shift
+            if "$@" >"$tag.log" 2>&1; then echo "PASS $tag"; else
+              echo "FAIL $tag exit=$?"
+              grep -Eio 'not found|no medium found|permission denied|unrecognized subcommand|no space left|connection refused|not connected|unauthorized|forbidden|timed out|timeout|unsupported|not running|not installed|signature verification failed|checksum mismatch|failed to connect to bus|failed to pull|no such file or directory|not linked|landlock|seccomp|missing signature|rate limit|denied|failed to resolve|context deadline exceeded|no matching manifest|certificate signed by unknown authority|not registered|unavailable|failed to download|image verification failed|HTTP [45][0-9]{2}' "$tag.log" | sort -u | head -15 || :
+              return 1
+            fi
+          }
+          uname -rm
+          getconf GNU_LIBC_VERSION
+          df -h --output=size,avail / | tail -1
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          if test -S "$XDG_RUNTIME_DIR/bus"; then export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; fi
+          ready=1
+          check UserManager systemctl --user show -p Version || ready=0
+          check UserBus busctl --user list || ready=0
+          check ServiceLaunch systemd-run --user --wait --collect /usr/bin/true || ready=0
+          check DockerSocket test -S /var/run/docker.sock || ready=0
+          check DockerInfo docker info || ready=0
+          check DockerPS docker ps -q || ready=0
+          docker version --format '{{.Server.Version}}' || :
+          check Lsof command -v lsof || ready=0
+          check X11 timeout 15 xvfb-run -a xdpyinfo || :
+          echo "X11 test is ephemeral. No linked desktop or controller credentials."
+          python3 - <<'PY'
+          import ctypes
+          lib=ctypes.CDLL(None,use_errno=True)
+          abi=lib.syscall(444,0,0,1)
+          print("Landlock ABI",abi)
+          assert abi>=3
+          PY
+          check SeccompNotification grep -w user_notif /proc/sys/kernel/seccomp/actions_avail || ready=0
+          echo "Nested seccomp qualification requires actual sandbox admission."
+          fetch() {
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 1 --max-time 45 "$1" -o "$2"
+            echo "$3  $2" | sha256sum -c -
+          }
+          check ExistingCosign command -v cosign || :
+          fetch https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 cosign 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+          chmod 700 cosign
+          check Cosign cosign version
+          fetch https://github.com/NVIDIA/NOCA/releases/download/v0.0.1/noca_0.0.1_linux_amd64.tar.gz noca.tar.gz 7e57c619beec8db9f9f73c8cbf0ab370159bd39ad82bba43dc2b57dc4801e187
+          fetch https://github.com/NVIDIA/OpenShell/releases/download/v0.1.4/openshell-x86_64-unknown-linux-musl.tar.gz openshell.tar.gz 2b65178e62e1ece1d90d482555e9f1f98ff0296e058409b33418104b6333df07
+          for tool in noca openshell; do
+            member=$(tar tzf "$tool.tar.gz" | grep -E "(^|/)$tool$")
+            tar xOzf "$tool.tar.gz" "$member" > "$tool"
+            chmod 700 "$tool"
+          done
+          check NOCA noca version
+          check NOCA001 grep -F 0.0.1 NOCA.log
+          check OpenShell openshell --version
+          check OpenShell014 grep -F 0.1.4 OpenShell.log
+          if check DoctorAvailable openshell doctor --help; then check Doctor timeout 30 openshell doctor || :; fi
+          test "$ready" = 1
+          started=1
+          check GatewayStart timeout 210 noca gateway start
+          check GatewayStatus noca gateway status
+          check Connected grep -iw connected GatewayStatus.log
+          check Running grep -iw running GatewayStatus.log
+          check SignedLite timeout 310 noca sandbox create --name lite-test --lite --base-tag v0.0.1
+          check SandboxStatus noca sandbox status lite-test
+          check ToolCatalog timeout 20 noca sandbox tools lite-test || :
+          gw=$(grep -Eo 'noca-[a-z0-9]{6,}' GatewayStatus.log | head -1 || :)
+          scope=()
+          if test -n "$gw"; then scope=(--gateway "$gw"); fi
+          check SyntheticExec timeout 35 openshell "${scope[@]}" sandbox exec --name lite-test --no-tty --no-login-shell -- sh -c 'test ! -S /var/run/docker.sock && echo $((19+23))'
+          check SyntheticResult grep -x 42 SyntheticExec.log
+          echo "Synthetic shell arithmetic and absent Docker socket only. Controller operations untested."
