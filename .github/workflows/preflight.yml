@@ -116,7 +116,8 @@ jobs:
           check OpenShell014 grep -F 0.1.4 OpenShell.log
           if check DoctorAvailable openshell doctor --help; then check Doctor timeout 30 openshell doctor || :; fi
           test "$ready" = 1
-          systemd --version | head -1 | cut -d' ' -f1-2
+          systemctl --version | sed -n '1p' | cut -d' ' -f1-2
+          systemd-creds --version | sed -n '1p' | cut -d' ' -f1-2
           check UserCredsOption systemd-creds --user --version
           printf '%s' 'synthetic-roundtrip-42' > marker
           check Encrypt timeout 12 systemd-creds --user encrypt --name=noca-test --with-key=auto - marker.cred < marker
